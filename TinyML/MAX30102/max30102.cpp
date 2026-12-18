@@ -7,11 +7,6 @@
  *  Modele IA : ei-max30102-arduino-1.0.1-impulse-#1
  *              Entrees : [heart_rate, spo2, sys_bp, dia_bp]
  *              Classes : hypertension | hypoxie | normal | tachycardie
- *
- *  Bibliotheques requises :
- *    1) PubSubClient (Nick O'Leary)
- *    2) DFRobot_BloodOxygen_S
- *    3) ei-max30102-arduino-1.0.1-impulse-#1.zip (Edge Impulse)
  * ============================================================================
  */
 
@@ -23,10 +18,7 @@
 #include <strings.h>
 #include <stdio.h>
 
-// Bonne librairie extraite de ton ancien code fonctionnel
 #include "DFRobot_BloodOxygen_S.h"
-
-// Modele Edge Impulse MAX30102 (adapter la casse exacte si besoin)
 #include <MAX30102_inferencing.h>
 
 // ---------------------------------------------------------------------------
@@ -44,23 +36,22 @@
 //  2. Wi-Fi & MQTT (Raspberry Pi)
 // ---------------------------------------------------------------------------
 const char* WIFI_SSID   = "iot";
-const char* WIFI_PASS   = "iotisis;"; // Avec le point-virgule final
+const char* WIFI_PASS   = "iotisis;";
 
 const char* MQTT_BROKER = "172.18.32.42";
 const int   MQTT_PORT   = 1883;
 
 const char* MQTT_TOPIC_ONLINE    = "esp32/sante/max30102/online";
 const char* MQTT_TOPIC_DOIGT     = "esp32/sante/max30102/doigt";
-const char* MQTT_TOPIC_ETAT      = "esp32/sante/max30102/etat";      // Classe seule
+const char* MQTT_TOPIC_ETAT      = "esp32/sante/max30102/etat";
 const char* MQTT_TOPIC_BPM       = "esp32/sante/max30102/bpm";
 const char* MQTT_TOPIC_SPO2      = "esp32/sante/max30102/spo2";
 const char* MQTT_TOPIC_SYS_BP    = "esp32/sante/max30102/sys_bp";
 const char* MQTT_TOPIC_DIA_BP    = "esp32/sante/max30102/dia_bp";
 const char* MQTT_TOPIC_CONFIANCE = "esp32/sante/max30102/confiance";
 const char* MQTT_TOPIC_JSON      = "esp32/sante/max30102/json";
-const char* MQTT_TOPIC_BP_CMD    = "esp32/sante/max30102/tension";   // Commande entrante
+const char* MQTT_TOPIC_BP_CMD    = "esp32/sante/max30102/tension";
 
-#define MQTT_HEARTBEAT_MS   2000
 #define MQTT_RETRY_MS       5000
 #define WIFI_RETRY_MS       10000
 
@@ -71,86 +62,124 @@ static char         mqtt_client_id[48];
 static uint32_t last_wifi_retry_ms = 0;
 static uint32_t last_mqtt_retry_ms = 0;
 
-// Anti-spam des publications MQTT
-static char     last_pub_finger[16] = "";
-static char     last_pub_label[32]  = "";
-static int32_t  last_pub_bpm        = -1;
-static int32_t  last_pub_spo2       = -1;
-static int32_t  last_pub_sys_bp     = -1;
-static int32_t  last_pub_dia_bp     = -1;
-static uint32_t last_pub_ms         = 0;
-
 // ---------------------------------------------------------------------------
 //  3. Configuration I2C & DFRobot_BloodOxygen_S
 // ---------------------------------------------------------------------------
-#define I2C_SDA_PIN          21       // D/T sur FireBeetle
-#define I2C_SCL_PIN          22       // C/R sur FireBeetle
-#define I2C_CLOCK_HZ         100000
-#define MAX30102_ADDR        0x57
+#define I2C_SDA_PIN           21      // D/T sur FireBeetle
+#define I2C_SCL_PIN           22      // C/R sur FireBeetle
+#define I2C_CLOCK_HZ          100000
+#define MAX30102_ADDR         0x57
 
-#define INTERVALLE_LECTURE   1000     // 1 cycle par seconde (comme ton ancien code)
-#define MAX_CYCLES_SANS_DOIGT 5       // 5 s avant de declarer le doigt retire
-#define CONFIDENCE_THRESHOLD 0.60f
+#define INTERVALLE_LECTURE    500     // Poll toutes les 500 ms (plus reactif)
+#define CYCLES_ABSENCE_MAX    8       // 8 * 500 ms = 4 s sans mesure -> doigt absent
+#define CONFIDENCE_THRESHOLD  0.60f
+
+// Plages de vraisemblance pour rejeter les pics dus a la pression/mouvement
+#define BPM_MIN_VALIDE        45
+#define BPM_MAX_VALIDE        180
+#define SPO2_MIN_VALIDE       75
+#define SPO2_MAX_VALIDE       100
 
 // Tension par defaut (modifiable via Serie "bp 150 95" ou MQTT)
-#define DEFAULT_SYS_BP       120.0f
-#define DEFAULT_DIA_BP       80.0f
+#define DEFAULT_SYS_BP        120.0f
+#define DEFAULT_DIA_BP        80.0f
 
 DFRobot_BloodOxygen_S_I2C MAX30102(&Wire, MAX30102_ADDR);
 
 static bool     max_connected     = false;
 static uint32_t last_sensor_cycle = 0;
+static uint8_t  diag_count        = 0;
 
-// Memoire tampon anti -1 transitoires (issue de ton ancien code)
-static int      dernier_bpm_valide  = -1;
-static int      dernier_spo2_valide = -1;
-static uint8_t  compteur_sans_doigt = 0;
+// Lissage (mediane sur 3 valeurs valides pour eviter les faux pics)
+#define FILTER_SIZE 3
+static int     bpm_hist[FILTER_SIZE]  = {0};
+static int     spo2_hist[FILTER_SIZE] = {0};
+static uint8_t bpm_count = 0, bpm_idx = 0;
+static uint8_t spo2_count = 0, spo2_idx = 0;
+
+static int      dernier_bpm_lisse   = -1;
+static int      dernier_spo2_lisse  = -1;
+static uint8_t  cycles_sans_mesure  = 0;
 static bool     finger_present      = false;
 
-// Entrees Edge Impulse : ordre EXACT [heart_rate, spo2, sys_bp, dia_bp]
-static float ei_features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE] = {0};
-static float current_sys_bp = DEFAULT_SYS_BP;
-static float current_dia_bp = DEFAULT_DIA_BP;
+static char     last_pub_finger[16] = "";
+static float    ei_features[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE] = {0};
+static float    current_sys_bp = DEFAULT_SYS_BP;
+static float    current_dia_bp = DEFAULT_DIA_BP;
 
 // ---------------------------------------------------------------------------
-//  Outils I2C & Initialisation capteur
+//  Outils de filtrage
+// ---------------------------------------------------------------------------
+static int median3(int a, int b, int c) {
+  if (a > b) { int t = a; a = b; b = t; }
+  if (b > c) { int t = b; b = c; c = t; }
+  if (a > b) { int t = a; a = b; b = t; }
+  return b;
+}
+
+static int addAndFilter(int buf[FILTER_SIZE], uint8_t &count, uint8_t &idx, int val) {
+  buf[idx] = val;
+  idx = (idx + 1) % FILTER_SIZE;
+  if (count < FILTER_SIZE) count++;
+  if (count == 1) return val;
+  if (count == 2) return (buf[0] + buf[1]) / 2;
+  return median3(buf[0], buf[1], buf[2]);
+}
+
+static void resetMeasurements() {
+  bpm_count = 0;  bpm_idx = 0;
+  spo2_count = 0; spo2_idx = 0;
+  dernier_bpm_lisse  = -1;
+  dernier_spo2_lisse = -1;
+  cycles_sans_mesure = 0;
+}
+
+// ---------------------------------------------------------------------------
+//  Outils I2C & Initialisation
 // ---------------------------------------------------------------------------
 static bool checkI2CDevice(uint8_t address) {
   Wire.beginTransmission(address);
-  return (Wire.endTransmission() == 0);
+  return (Wire.endTransmission(true) == 0);
+}
+
+static void scanI2CBus() {
+  int found = 0;
+  Serial.print("[I2C SCAN] Adresses detectees : ");
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission(true) == 0) {
+      Serial.printf("0x%02X ", addr);
+      found++;
+    }
+  }
+  if (found == 0) Serial.print("AUCUNE (verifiez 3V3, GND, SDA=D/T(21), SCL=C/R(22))");
+  Serial.println();
 }
 
 static bool initMAX30102() {
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_CLOCK_HZ);
   Wire.setTimeOut(50);
+  delay(300);
 
   if (!checkI2CDevice(MAX30102_ADDR)) {
-    Serial.println("[ERREUR] MAX30102 introuvable sur 0x57. Verifiez SDA=D/T(21), SCL=C/R(22), 3V3, GND.");
+    Serial.println("[ERREUR] MAX30102 introuvable sur 0x57.");
+    scanI2CBus();
     return false;
   }
 
   if (MAX30102.begin()) {
     MAX30102.sensorStartCollect();
-    Serial.println("[OK] DFRobot MAX30102 initialise et collecte demarree ! Posez le doigt.");
+    resetMeasurements();
+    Serial.println("[OK] DFRobot MAX30102 pret. Posez le doigt doucement (sans appuyer fort) et restez immobile ~4 s.");
     return true;
   }
 
-  Serial.println("[ERREUR] Echec MAX30102.begin() (DFRobot_BloodOxygen_S).");
+  Serial.println("[ERREUR] Echec MAX30102.begin().");
   return false;
 }
 
-static void invalidatePublishedCache() {
-  last_pub_finger[0] = '\0';
-  last_pub_label[0]  = '\0';
-  last_pub_bpm       = -1;
-  last_pub_spo2      = -1;
-  last_pub_sys_bp    = -1;
-  last_pub_dia_bp    = -1;
-}
-
 // ---------------------------------------------------------------------------
-//  Callback Edge Impulse (StandardScaler integre au modele)
+//  Callback Edge Impulse
 // ---------------------------------------------------------------------------
 static int ei_get_data(size_t offset, size_t length, float *out_ptr) {
   if (offset + length > EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) return -1;
@@ -171,79 +200,53 @@ static void publishFingerState(const char* state) {
   }
 }
 
-static void publishMax30102Data(const char* label,
-                                int32_t bpm,
-                                int32_t spo2,
-                                float sys_bp,
-                                float dia_bp,
-                                float confidence,
-                                bool force_publish) {
+static void publishIdleState() {
   if (!mqttClient.connected()) return;
+  mqttClient.publish(MQTT_TOPIC_ETAT, "en_attente", true);
+  mqttClient.publish(MQTT_TOPIC_BPM, "0", true);
+  mqttClient.publish(MQTT_TOPIC_SPO2, "0", true);
+  mqttClient.publish(MQTT_TOPIC_CONFIANCE, "0.0", true);
+  mqttClient.publish(MQTT_TOPIC_JSON, "{\"classe\":\"en_attente\",\"bpm\":0,\"spo2\":0,\"sys_bp\":120,\"dia_bp\":80,\"confiance\":0.0}", true);
+}
 
-  uint32_t now_ms = millis();
-  int32_t sys_i   = (int32_t)lroundf(sys_bp);
-  int32_t dia_i   = (int32_t)lroundf(dia_bp);
-
-  bool changed = (strcmp(label, last_pub_label) != 0) ||
-                 (bpm   != last_pub_bpm)              ||
-                 (spo2  != last_pub_spo2)             ||
-                 (sys_i != last_pub_sys_bp)           ||
-                 (dia_i != last_pub_dia_bp);
-
-  if (!force_publish && !changed && (now_ms - last_pub_ms < MQTT_HEARTBEAT_MS)) {
-    return;
-  }
+static void publishMax30102Data(const char* label, int bpm, int spo2, float sys_bp, float dia_bp, float confidence) {
+  if (!mqttClient.connected()) return;
 
   char num_buf[16];
   char json[256];
+  int  sys_i    = (int)lroundf(sys_bp);
+  int  dia_i    = (int)lroundf(dia_bp);
   float conf_pct = confidence * 100.0f;
 
-  bool ok = true;
-  ok &= mqttClient.publish(MQTT_TOPIC_ETAT, label, true);
+  mqttClient.publish(MQTT_TOPIC_ETAT, label, true);
 
-  snprintf(num_buf, sizeof(num_buf), "%ld", (long)bpm);
-  ok &= mqttClient.publish(MQTT_TOPIC_BPM, num_buf, true);
+  snprintf(num_buf, sizeof(num_buf), "%d", bpm);
+  mqttClient.publish(MQTT_TOPIC_BPM, num_buf, true);
 
-  snprintf(num_buf, sizeof(num_buf), "%ld", (long)spo2);
-  ok &= mqttClient.publish(MQTT_TOPIC_SPO2, num_buf, true);
+  snprintf(num_buf, sizeof(num_buf), "%d", spo2);
+  mqttClient.publish(MQTT_TOPIC_SPO2, num_buf, true);
 
-  snprintf(num_buf, sizeof(num_buf), "%ld", (long)sys_i);
-  ok &= mqttClient.publish(MQTT_TOPIC_SYS_BP, num_buf, true);
+  snprintf(num_buf, sizeof(num_buf), "%d", sys_i);
+  mqttClient.publish(MQTT_TOPIC_SYS_BP, num_buf, true);
 
-  snprintf(num_buf, sizeof(num_buf), "%ld", (long)dia_i);
-  ok &= mqttClient.publish(MQTT_TOPIC_DIA_BP, num_buf, true);
+  snprintf(num_buf, sizeof(num_buf), "%d", dia_i);
+  mqttClient.publish(MQTT_TOPIC_DIA_BP, num_buf, true);
 
   snprintf(num_buf, sizeof(num_buf), "%.1f", conf_pct);
-  ok &= mqttClient.publish(MQTT_TOPIC_CONFIANCE, num_buf, true);
+  mqttClient.publish(MQTT_TOPIC_CONFIANCE, num_buf, true);
 
   snprintf(json, sizeof(json),
-           "{\"classe\":\"%s\",\"bpm\":%ld,\"spo2\":%ld,\"sys_bp\":%ld,\"dia_bp\":%ld,\"confiance\":%.1f}",
-           label, (long)bpm, (long)spo2, (long)sys_i, (long)dia_i, conf_pct);
-  ok &= mqttClient.publish(MQTT_TOPIC_JSON, json, true);
+           "{\"classe\":\"%s\",\"bpm\":%d,\"spo2\":%d,\"sys_bp\":%d,\"dia_bp\":%d,\"confiance\":%.1f}",
+           label, bpm, spo2, sys_i, dia_i, conf_pct);
+  mqttClient.publish(MQTT_TOPIC_JSON, json, true);
 
-  if (ok) {
-    strlcpy(last_pub_label, label, sizeof(last_pub_label));
-    last_pub_bpm    = bpm;
-    last_pub_spo2   = spo2;
-    last_pub_sys_bp = sys_i;
-    last_pub_dia_bp = dia_i;
-    last_pub_ms     = now_ms;
-    Serial.printf("[MQTT] -> %s : '%s' | %s\n", MQTT_TOPIC_ETAT, label, json);
-  } else {
-    Serial.printf("[MQTT] Echec publication (rc=%d)\n", mqttClient.state());
-  }
+  Serial.printf("[MQTT] -> %s : '%s' | %s\n", MQTT_TOPIC_ETAT, label, json);
 }
 
 // ---------------------------------------------------------------------------
 //  Inference Edge Impulse
 // ---------------------------------------------------------------------------
-static void runInferenceAndPublish(float bpm,
-                                   float spo2,
-                                   float sys_bp,
-                                   float dia_bp,
-                                   bool is_test,
-                                   bool force_publish) {
-  // Ordre EXACT : heart_rate, spo2, sys_bp, dia_bp
+static void runInferenceAndPublish(float bpm, float spo2, float sys_bp, float dia_bp, bool is_test) {
   ei_features[0] = bpm;
   ei_features[1] = spo2;
   ei_features[2] = sys_bp;
@@ -254,9 +257,8 @@ static void runInferenceAndPublish(float bpm,
   signal.get_data     = &ei_get_data;
 
   ei_impulse_result_t result = {0};
-  EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
-  if (err != EI_IMPULSE_OK) {
-    Serial.printf("[ERREUR] Echec run_classifier (%d)\n", (int)err);
+  if (run_classifier(&signal, &result, false) != EI_IMPULSE_OK) {
+    Serial.println("[ERREUR] Echec run_classifier.");
     return;
   }
 
@@ -266,31 +268,20 @@ static void runInferenceAndPublish(float bpm,
   for (size_t ix = 0; ix < EI_CLASSIFIER_LABEL_COUNT; ix++) {
     float v = result.classification[ix].value;
     Serial.printf("%s=%.1f%% ", result.classification[ix].label, v * 100.0f);
-    if (v > best_val) {
-      best_val = v;
-      best_idx = ix;
-    }
+    if (v > best_val) { best_val = v; best_idx = ix; }
   }
   Serial.printf("| BPM=%.0f SpO2=%.0f%% BP=%.0f/%.0f\n", bpm, spo2, sys_bp, dia_bp);
 
   const char* best_label = result.classification[best_idx].label;
   if (best_val >= CONFIDENCE_THRESHOLD) {
-    Serial.printf(">> CLASSE : %s (%.1f %%)\n", best_label, best_val * 100.0f);
-    publishMax30102Data(best_label,
-                        (int32_t)lroundf(bpm),
-                        (int32_t)lroundf(spo2),
-                        sys_bp,
-                        dia_bp,
-                        best_val,
-                        force_publish);
+    publishMax30102Data(best_label, (int)lroundf(bpm), (int)lroundf(spo2), sys_bp, dia_bp, best_val);
   } else {
-    Serial.printf(">> CLASSE : incertain (meilleur: %s %.1f %%)\n",
-                  best_label, best_val * 100.0f);
+    Serial.printf(">> CLASSE incertaine (%s %.1f %%)\n", best_label, best_val * 100.0f);
   }
 }
 
 // ---------------------------------------------------------------------------
-//  Commandes Tension (MQTT ou Serie) & Test rapide
+//  Commandes Tension (MQTT / Serie) & Test
 // ---------------------------------------------------------------------------
 static void parseAndApplyBP(const char* raw) {
   char buf[48];
@@ -305,119 +296,90 @@ static void parseAndApplyBP(const char* raw) {
     updated = true;
     Serial.printf("[BP] Reinitialisee -> %.0f / %.0f mmHg\n", current_sys_bp, current_dia_bp);
   } else {
-    float s = 0.0f, d = 0.0f;
+    float s = 0, d = 0;
     if ((sscanf(p, "%f , %f", &s, &d) == 2 || sscanf(p, "%f %f", &s, &d) == 2) &&
-        s >= 70.0f && s <= 250.0f && d >= 40.0f && d <= 150.0f && s > d) {
+        s >= 70 && s <= 250 && d >= 40 && d <= 150 && s > d) {
       current_sys_bp = s;
       current_dia_bp = d;
       updated = true;
       Serial.printf("[BP] Tension mise a jour -> %.0f / %.0f mmHg\n", current_sys_bp, current_dia_bp);
-    } else {
-      Serial.printf("[BP] Format invalide ('%s'). Ex: 150,95 ou reset\n", raw);
     }
   }
 
-  if (updated && dernier_bpm_valide > 0 && dernier_spo2_valide > 0) {
-    runInferenceAndPublish((float)dernier_bpm_valide, (float)dernier_spo2_valide,
-                           current_sys_bp, current_dia_bp, false, true);
+  if (updated && dernier_bpm_lisse > 0 && dernier_spo2_lisse > 0) {
+    runInferenceAndPublish((float)dernier_bpm_lisse, (float)dernier_spo2_lisse, current_sys_bp, current_dia_bp, false);
   }
 }
 
 static void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (strcmp(topic, MQTT_TOPIC_BP_CMD) != 0) return;
-
   char msg[48];
-  size_t copy_len = (length < sizeof(msg) - 1) ? length : (sizeof(msg) - 1);
-  memcpy(msg, payload, copy_len);
-  msg[copy_len] = '\0';
+  size_t len = (length < sizeof(msg) - 1) ? length : (sizeof(msg) - 1);
+  memcpy(msg, payload, len);
+  msg[len] = '\0';
   parseAndApplyBP(msg);
 }
 
 static void handleSerialCommands() {
   if (!Serial.available()) return;
-
   String cmd = Serial.readStringUntil('\n');
   cmd.trim();
-  if (cmd.length() == 0) return;
-
   if (cmd.equalsIgnoreCase("r")) {
-    Serial.println("\n[CMD] Reinitialisation MAX30102...");
     max_connected = initMAX30102();
-    dernier_bpm_valide  = -1;
-    dernier_spo2_valide = -1;
-    compteur_sans_doigt = 0;
-    finger_present      = false;
+    finger_present = false;
     publishFingerState("absent");
+    publishIdleState();
   } else if (strncasecmp(cmd.c_str(), "bp ", 3) == 0) {
     parseAndApplyBP(cmd.c_str() + 3);
   } else if (strncasecmp(cmd.c_str(), "test ", 5) == 0) {
-    float tb = 0, ts = 0, tsy = 0, td = 0;
-    const char* args = cmd.c_str() + 5;
-    if (sscanf(args, "%f %f %f %f", &tb, &ts, &tsy, &td) == 4 ||
-        sscanf(args, "%f,%f,%f,%f", &tb, &ts, &tsy, &td) == 4) {
-      runInferenceAndPublish(tb, ts, tsy, td, true, true);
-    } else {
-      Serial.println("[TEST] Format: test <bpm> <spo2> <sys_bp> <dia_bp> (ex: test 125 97 120 80)");
+    float tb, ts, tsy, td;
+    if (sscanf(cmd.c_str() + 5, "%f %f %f %f", &tb, &ts, &tsy, &td) == 4 ||
+        sscanf(cmd.c_str() + 5, "%f,%f,%f,%f", &tb, &ts, &tsy, &td) == 4) {
+      runInferenceAndPublish(tb, ts, tsy, td, true);
     }
-  } else {
-    Serial.println("[CMD] Commandes : 'r' | 'bp 150 95' | 'bp reset' | 'test 125 97 120 80'");
   }
 }
 
 // ---------------------------------------------------------------------------
-//  Gestion Wi-Fi & MQTT (non bloquante)
+//  Wi-Fi & MQTT non bloquants
 // ---------------------------------------------------------------------------
 static void connectWiFi(uint32_t timeout_ms) {
   if (WiFi.status() == WL_CONNECTED) return;
-
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.printf("[WiFi] Connexion a '%s'", WIFI_SSID);
-
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeout_ms) {
     delay(250);
     Serial.print(".");
   }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("\n[WiFi] Connecte ! IP : %s\n", WiFi.localIP().toString().c_str());
-  } else {
-    Serial.println("\n[WiFi] Delai depasse (nouvelle tentative auto en cours).");
-  }
+  Serial.println(WiFi.status() == WL_CONNECTED ? "\n[WiFi] Connecte !" : "\n[WiFi] En attente...");
 }
 
 static void maintainNetwork() {
   uint32_t now_ms = millis();
-
   if (WiFi.status() != WL_CONNECTED) {
     if (now_ms - last_wifi_retry_ms >= WIFI_RETRY_MS) {
       last_wifi_retry_ms = now_ms;
-      Serial.println("[WiFi] Reconnexion...");
       WiFi.begin(WIFI_SSID, WIFI_PASS);
     }
     return;
   }
-
   if (!mqttClient.connected()) {
     if (now_ms - last_mqtt_retry_ms >= MQTT_RETRY_MS) {
       last_mqtt_retry_ms = now_ms;
-      Serial.printf("[MQTT] Connexion a %s:%d (%s)...", MQTT_BROKER, MQTT_PORT, mqtt_client_id);
-
       if (mqttClient.connect(mqtt_client_id, MQTT_TOPIC_ONLINE, 0, true, "0")) {
-        Serial.println(" Connecte !");
+        Serial.println("[MQTT] Connecte !");
         mqttClient.publish(MQTT_TOPIC_ONLINE, "1", true);
         mqttClient.subscribe(MQTT_TOPIC_BP_CMD);
-        invalidatePublishedCache();
+        last_pub_finger[0] = '\0';
         publishFingerState(finger_present ? "present" : "absent");
-      } else {
-        Serial.printf(" Echec (rc=%d)\n", mqttClient.state());
+        if (!finger_present) publishIdleState();
       }
     }
     return;
   }
-
   mqttClient.loop();
 }
 
@@ -425,22 +387,13 @@ static void maintainNetwork() {
 void setup() {
   Serial.begin(115200);
   Serial.setTimeout(50);
-  uint32_t t = millis();
-  while (!Serial && millis() - t < 3000) delay(10);
+  delay(500);
 
   Serial.println("\n=== Carte 2 : DFRobot_BloodOxygen_S (Edge Impulse) -> MQTT ===");
-  Serial.printf("Classes du modele (%u) : ", (unsigned)EI_CLASSIFIER_LABEL_COUNT);
-  for (size_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-    Serial.printf("[%s] ", ei_classifier_inferencing_categories[i]);
-  }
-  Serial.printf("\nTension par defaut : %.0f / %.0f mmHg\n", current_sys_bp, current_dia_bp);
-  Serial.println("Commandes Serie : 'r' | 'bp 150 95' | 'bp reset' | 'test 125 97 120 80'\n");
-
   max_connected = initMAX30102();
 
   uint64_t chipid = ESP.getEfuseMac();
-  snprintf(mqtt_client_id, sizeof(mqtt_client_id),
-           "FireBeetle_MAX30102_%04X", (uint16_t)(chipid & 0xFFFF));
+  snprintf(mqtt_client_id, sizeof(mqtt_client_id), "FireBeetle_MAX30102_%04X", (uint16_t)(chipid & 0xFFFF));
 
   connectWiFi(15000);
   mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
@@ -459,24 +412,24 @@ void loop() {
   if (millis() - last_sensor_cycle < INTERVALLE_LECTURE) return;
   last_sensor_cycle = millis();
 
-  // 1. Verification deconnexion materielle & reconnexion auto
-  bool maxPresent = checkI2CDevice(MAX30102_ADDR);
-  if (!maxPresent) {
-    if (max_connected) {
-      Serial.println("[DIAGNOSTIC] Alerte : MAX30102 deconnecte !");
-    }
-    max_connected       = false;
-    dernier_bpm_valide  = -1;
-    dernier_spo2_valide = -1;
-    compteur_sans_doigt = 0;
+  // 1. Controle I2C
+  if (!checkI2CDevice(MAX30102_ADDR)) {
+    max_connected = false;
+    resetMeasurements();
     if (finger_present) {
       finger_present = false;
       publishFingerState("absent");
+      publishIdleState();
+    }
+    if (++diag_count >= 6) {
+      diag_count = 0;
+      Serial.println("[ATTENTE] MAX30102 introuvable sur 0x57...");
+      scanI2CBus();
     }
     return;
   }
-
-  if (maxPresent && !max_connected) {
+  diag_count = 0;
+  if (!max_connected) {
     max_connected = initMAX30102();
     if (!max_connected) return;
   }
@@ -486,38 +439,50 @@ void loop() {
   int rawSpo2 = MAX30102._sHeartbeatSPO2.SPO2;
   int rawBpm  = MAX30102._sHeartbeatSPO2.Heartbeat;
 
-  // Anti -1 transitoires (identique a ton ancien code)
-  if (rawBpm > 0 || rawSpo2 > 0) {
-    compteur_sans_doigt = 0;
-    if (rawBpm  > 0) dernier_bpm_valide  = rawBpm;
-    if (rawSpo2 > 0) dernier_spo2_valide = rawSpo2;
+  bool bpmOk  = (rawBpm  >= BPM_MIN_VALIDE  && rawBpm  <= BPM_MAX_VALIDE);
+  bool spo2Ok = (rawSpo2 >= SPO2_MIN_VALIDE && rawSpo2 <= SPO2_MAX_VALIDE);
 
-    if (!finger_present) {
-      finger_present = true;
-      publishFingerState("present");
+  // Aucune nouvelle valeur valide sur ce cycle
+  if (!bpmOk && !spo2Ok) {
+    cycles_sans_mesure++;
+    if (finger_present && cycles_sans_mesure >= CYCLES_ABSENCE_MAX) {
+      finger_present = false;
+      resetMeasurements();
+      publishFingerState("absent");
+      publishIdleState();
+      Serial.println("[MAX30102] Doigt retire -> etat remis en 'en_attente'.");
     }
-  } else {
-    compteur_sans_doigt++;
-    if (compteur_sans_doigt >= MAX_CYCLES_SANS_DOIGT) {
-      dernier_bpm_valide  = -1;
-      dernier_spo2_valide = -1;
-      if (finger_present) {
-        finger_present = false;
-        publishFingerState("absent");
-      }
-    }
+    return; // On ne republie PAS d'anciennes valeurs perimees !
   }
 
-  Serial.printf("MAX30102 -> SpO2: %d %% (brut:%d) | BPM: %d (brut:%d)\n",
-                dernier_spo2_valide, rawSpo2, dernier_bpm_valide, rawBpm);
+  // Nouvelle mesure valide detectee
+  cycles_sans_mesure = 0;
+  if (!finger_present) {
+    finger_present = true;
+    publishFingerState("present");
+  }
 
-  // 3. Classification Edge Impulse & publication MQTT des qu'une paire valide existe
-  if (dernier_bpm_valide > 0 && dernier_spo2_valide > 0) {
-    runInferenceAndPublish((float)dernier_bpm_valide,
-                           (float)dernier_spo2_valide,
+  if (bpmOk) {
+    dernier_bpm_lisse = addAndFilter(bpm_hist, bpm_count, bpm_idx, rawBpm);
+  }
+  if (spo2Ok) {
+    dernier_spo2_lisse = addAndFilter(spo2_hist, spo2_count, spo2_idx, rawSpo2);
+  }
+
+  Serial.printf("[MESURE] Brut BPM=%d SpO2=%d%% | Lisse BPM=%d SpO2=%d%%\n",
+                rawBpm, rawSpo2, dernier_bpm_lisse, dernier_spo2_lisse);
+
+  // Si on a les deux valeurs lissees -> inference IA + publication complete
+  if (dernier_bpm_lisse > 0 && dernier_spo2_lisse > 0) {
+    runInferenceAndPublish((float)dernier_bpm_lisse,
+                           (float)dernier_spo2_lisse,
                            current_sys_bp,
                            current_dia_bp,
-                           false,
                            false);
+  } else if (mqttClient.connected() && bpmOk) {
+    // Envoie le BPM des qu'il arrive en attendant le verrouillage SpO2
+    char num_buf[16];
+    snprintf(num_buf, sizeof(num_buf), "%d", dernier_bpm_lisse);
+    mqttClient.publish(MQTT_TOPIC_BPM, num_buf, true);
   }
 }
