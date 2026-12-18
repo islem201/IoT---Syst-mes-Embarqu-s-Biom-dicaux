@@ -68,7 +68,7 @@ Chaque anomalie détectée par le MAX30102 est associée à un médicament « at
 | Classe MAX30102 | Seuil (démo) | Médicament attendu (démo) | Priorité |
 | :--- | :--- | :--- | :--- |
 | `hypoxie` | SpO2 < 94 % | DAFALGAN | Critique |
-| `hypertension` | systolique ≥ 140 ou diastolique ≥ 90 mmHg (tension **simulée**) | Doliprane | Élevée |
+| `hypertension` | systolique ≥ 140 ou diastolique ≥ 90 mmHg (tension **simulée**) | Doliprane | Élevée (classe apprise par le modèle, mais ignorée par Node-RED dans la version actuelle, voir 0.8) |
 | `tachycardie` | BPM > 100 | PREDNISOLONE | Élevée |
 | `normal` | valeurs dans la norme | aucun | Veille |
 
@@ -193,23 +193,83 @@ En clair :
 5. Si c'est **le mauvais**, l'alarme continue.
 6. À tout moment, on peut **acquitter** l'alarme avec le bouton physique ou depuis le dashboard.
 
-### 0.8 Le tableau de bord en situation d'alerte
+![Flow Node-RED « Pilulier connecté »](wiki/images/tinyml/nodered-flow.png)
 
-![Dashboard Node-RED pendant une alerte tachycardie](wiki/images/tinyml/dashboard-alerte-tachycardie.png)
+*Capture : le flow Node-RED complet du pilulier.*
 
-*Capture du Dashboard 2.0 pendant une alerte « tachycardie ».*
+Comment lire ce flow, de gauche à droite :
+- **À gauche, les entrées MQTT** (nœuds violets, tous « Connecté ») : l'état du pilulier (MPU6050), les constantes et la classe IA (MAX30102), le comptage FOMO de la caméra, le statut de l'alarme et le bouton physique. Les images JPEG de la caméra arrivent par une entrée séparée.
+- **« Normalisation entrées »** : un seul nœud remet tous les messages au même format avant de les passer au cerveau. Son statut affiche la dernière info reçue (« MAX30102 : tachycardie »).
+- **« Cerveau — machine à états »** : c'est ici que tourne la machine à états décrite juste au-dessus. Son statut montre l'état courant : `ALARME_MEDICALE · PREDNISOLONE · 5 s`.
+- **« Horloge 1 s »** relance le cerveau chaque seconde pour gérer les minuteurs (rappel, délai avant ouverture, pause anti-rebond). **« Initialisation »** remet tout à zéro au démarrage.
+- **« Relais images caméra »** envoie les images directement au dashboard **sans passer par le cerveau** : les images sont lourdes, et la logique n'a besoin que du comptage.
+- **À droite, les sorties** : les 5 pages du dashboard (Accueil, Biomédical, Caméra, Pilulier et alarme, Historique), les commandes MQTT vers l'alarme et vers la tension simulée, et l'écriture du **fichier CSV** sur le Raspberry Pi (avec un nœud « Erreur CSV » qui signale si l'écriture échoue).
+- **« Routeur actions UI »** renvoie au cerveau les clics sur les boutons du dashboard (acquitter, valider la prise, couper la sonnerie).
 
-Ce qu'on lit sur cette capture :
-- **Le bandeau violet** : le modèle MAX30102 a détecté une **tachycardie** (BPM 150, supérieur à 100) avec une **confiance de 99,6 %**. Node-RED en déduit le médicament attendu pour la démo, **PREDNISOLONE** (compartiment n° 3), et l'alarme est active depuis 242 s.
-- **Les badges** résument la vérification croisée :
-  - « Boîte : maintenue fermée » : le MPU6050 n'a pas encore vu d'ouverture, d'où l'avertissement **« Pilulier non ouvert ! »** ;
-  - « bon médicament pas encore vu » : la caméra n'a pas encore confirmé PREDNISOLONE.
+### 0.8 Le tableau de bord, page par page
+
+En haut de chaque page, une barre indique **depuis quand chaque carte a envoyé un message** (Pilulier, MAX30102, Caméra, Alarme) avec une pastille verte ou rouge. On voit donc tout de suite si une carte est déconnectée.
+
+#### Page « Constantes » (MAX30102)
+
+![Dashboard : page Constantes](wiki/images/tinyml/dashboard-constantes.png)
+
+- **Les 3 jauges** : fréquence cardiaque `137 bpm` (seuil de tachycardie à 100), SpO2 `95 %` (seuil d'hypoxie à 94 %) et tension `120/80 mmHg`, **simulée** depuis Node-RED.
+- **Le cadre « Classification »** : la classe donnée par le modèle Edge Impulse (`tachycardie`) avec une **confiance de 99,6 %**, l'état du capteur (en ligne, doigt posé) et le médicament associé pour la démo (PREDNISOLONE, compartiment 3).
+- **Les courbes « Évolution »** sur 5 minutes : les traits pointillés sont les seuils. La courbe du BPM monte au-dessus de 100 à chaque fois qu'on pose le doigt, puis retombe à 0 quand on le retire : ce sont les moments **sans mesure**, pas une vraie chute du pouls.
+- **« Tension simulée »** : comme le MAX30102 ne mesure pas la tension, on envoie la valeur à la carte sur `esp32/sante/max30102/tension` pour alimenter le modèle. Dans cette version, Node-RED **ne déclenche pas d'alarme sur la classe `hypertension`**, puisqu'elle repose sur une valeur simulée.
+- **« Dernière trame »** : le JSON exact reçu de la carte (`classe`, `bpm`, `spo2`, `sys_bp`, `dia_bp`, `confiance`), utile pour le débogage.
+
+#### Page « Accueil » pendant une alerte
+
+![Dashboard : alerte tachycardie sur la page d'accueil](wiki/images/tinyml/dashboard-accueil-alerte.png)
+
+- **Le bandeau d'alerte** : « Tachycardie détectée », priorité **élevée**. Le médicament à prendre pour la démo est **PREDNISOLONE**, compartiment 3, et l'alarme sonne depuis **01:45**.
+- **Les badges** croisent les 3 IA :
+  - « Pilulier : fermeture » (MPU6050) ;
+  - « Caméra : mauvais médicament (Doliprane) » ;
+  - « PREDNISOLONE vu par la caméra : 0 ».
   
-  La prise ne peut donc **pas** être validée automatiquement.
-- **Les 3 boutons** : « Acquitter / Couper l'alarme » arrête tout, « Valider la prise » permet une validation manuelle par l'aidant, et « Couper la sonnerie seulement » arrête le bruit sans fermer l'alerte.
-- **Le panneau « Constantes live »** : les valeurs en direct (137 BPM, SpO2 95 %), la tension simulée (120/80 mmHg) et l'état du doigt. Le BPM du bandeau (150) est celui **au moment de la détection**, alors que le panneau montre la **dernière mesure**. Quand le doigt est absent, la dernière mesure valide reste affichée, pour éviter les valeurs vides.
-- **Le panneau « État du pilulier »** : la dernière classe envoyée par le MPU6050 (« Maintenue fermée ») et depuis combien de temps.
-- **Le panneau « Caméra live »** : il attend des images sur `esp32/sante/camera/image`. Au moment de la capture, la caméra ne publiait pas (« Caméra muette »), et la carte alarme apparaissait **hors ligne**. Le dashboard le signale clairement, ce qui montre l'intérêt de surveiller l'état de chaque carte.
+  Le système a donc vu un **mauvais** médicament et **pas encore le bon** : la prise n'est pas validée et l'alarme continue. C'est exactement le rôle de la vérification croisée.
+- **Le panneau « Pilulier »** montre l'historique du MPU6050 : ouverture à 15:57:11, fermeture à 15:57:18, puis une nouvelle ouverture et fermeture. Les gestes sont bien détectés en quelques secondes.
+- **Le panneau « Caméra »** montre l'image en direct avec les détections FOMO : un **point** au centre de chaque médicament reconnu (pas de boîte, voir la section 4.3).
+- **Point à améliorer** : la ligne sous le titre indique « pouls à 0 bpm, SpO2 0 % ». Elle reprend la dernière trame reçue au moment de l'alerte, quand le doigt n'était pas posé, alors que le panneau « Constantes » affiche bien `151 bpm`. Il faudrait garder la dernière mesure **valide** dans ce bandeau.
+
+#### Page « Caméra »
+
+![Dashboard : page Caméra avec détection FOMO](wiki/images/tinyml/dashboard-camera.png)
+
+- **L'image en direct** (`240 × 240`) de l'intérieur du pilulier, avec les détections FOMO : ici **DAFALGAN** est détecté (point orange au centre de la gélule). Les étiquettes « Doliprane » plus pâles sont des détections récentes qui s'effacent.
+- **« Détections en direct »** : un compartiment par médicament (Doliprane 1, DAFALGAN 2, PREDNISOLONE 3) et la confiance la plus haute pour chacun.
+- **« Flux vidéo »**, les chiffres qui comptent pour le TinyML :
+  - **Analyse caméra : 5,1 images/s, 106 ms par image.** C'est le temps d'inférence de **FOMO sur la XIAO ESP32S3**, à comparer aux **26 517 ms** de YOLO-Pro : FOMO est environ **250 fois plus rapide**, ce qui confirme le choix de la section 4.3.
+  - Images reçues par le dashboard : `4 img/s` (régularité ± 36 ms), délai estimé `≈ 375 ms` entre la caméra et l'écran, `0` reconnexion.
+- **« Réglages »** : on peut choisir le nombre d'images envoyées par seconde en MQTT (ici 8). Sans adresse IP, l'image passe par MQTT via le PC relais.
+
+### 0.9 Le scénario réel, vu dans l'historique
+
+![Dashboard : page Historique et observance](wiki/images/tinyml/dashboard-historique.png)
+
+La page **Historique** enregistre chaque événement dans `/home/pi/pilulier_historique.csv` sur le Raspberry Pi (export CSV possible). Elle calcule aussi des **indicateurs d'observance**, ici sur les 33 derniers événements de notre séance de test :
+
+| Indicateur | Valeur | Ce que ça veut dire |
+| :--- | :---: | :--- |
+| Prises conformes | `50 %` | La moitié des alertes se sont terminées par une prise du **bon** médicament |
+| Alarmes | `2` | 2 alertes déclenchées pendant le test |
+| Prises validées | `1` | 1 prise validée automatiquement (bon médicament + boîte refermée) |
+| Temps de réaction moyen | `50,1 s` | Délai entre le début de l'alarme et la prise validée |
+| Mauvais médicament | `2` | 2 fois, la caméra a vu un médicament qui n'était pas celui attendu |
+| Tachycardie / Hypoxie | `2` / `0` | Les 2 alertes venaient de tachycardies |
+| Rappels pilulier | `1` | 1 relance « pilulier pas encore ouvert » |
+
+**Le scénario complet, lu de bas en haut dans le tableau :**
+1. **15:57:37, prise validée** : tachycardie détectée, pilulier refermé et PREDNISOLONE reconnu. Temps de réaction : **50,1 s**. La boucle complète fonctionne.
+2. **15:57:51, nouvelle alerte médicale** : une nouvelle tachycardie démarre une deuxième alarme.
+3. **15:57:52** : la caméra reconnaît PREDNISOLONE (bon médicament), mais voit aussi un **DAFALGAN**, enregistré comme « mauvais médicament présenté » : le système ne valide pas tant qu'un médicament non attendu est visible.
+4. **15:58:02, rappel pilulier** : 10 s après le début de l'alarme, la boîte n'a pas été rouverte, donc Node-RED relance l'utilisateur.
+5. **15:58:30 à 16:00:33** : le MAX30102 passe plusieurs fois « hors ligne » puis « de nouveau en ligne ». La surveillance de connexion (LWT et délai sans message) détecte chaque coupure, et les valeurs `0 bpm` correspondent à ces périodes sans capteur. Ça montre que le système sait **signaler une carte qui décroche** au lieu d'afficher de fausses valeurs.
+
+**Ce qu'on en conclut** : la chaîne complète marche de bout en bout (détection d'anomalie, alarme, geste, reconnaissance du médicament, validation, historique), avec un temps de réaction mesuré. Les points faibles visibles sont les **coupures du MAX30102**, probablement des faux contacts ou le doigt retiré trop longtemps, et le cas où **plusieurs médicaments sont visibles en même temps**, qui bloque la validation.
 
 ---
 
@@ -485,6 +545,7 @@ Ces résultats nous ont fait passer à **FOMO (`MobileNetV2 0.35`)**, le détect
 | **Mode `Squash`** | La caméra donne une image `240 × 240` qu'on réduit en `160 × 160` sans la recadrer : on ne risque pas de couper un médicament placé au bord de l'image. |
 | **Quantification `int8`** | Obligatoire pour la vitesse et la mémoire sur la XIAO. |
 
+- **Mesure sur la carte** : le dashboard affiche une analyse caméra de **5,1 images/s, soit environ 106 ms par image** (section 0.8). C'est environ **250 fois plus rapide** que YOLO-Pro (26 517 ms) : FOMO rend la détection utilisable en temps réel.
 - Le modèle FOMO tourne en continu sur la XIAO ESP32S3 : la carte envoie à chaque image le temps d'inférence (`inf_ms`), les images par seconde (`fps`) et le nombre de médicaments détectés par classe (`counts`, `dets`), affichés en direct dans le tableau de bord « Caméra Live IA » de Node-RED (section 0.8).
 - Pour la suite, on vise un jeu de **400 à 600 images** où **tous** les médicaments visibles sont annotés, ce qui corrige les deux causes principales du rappel faible observé avec YOLO.
 
@@ -500,7 +561,7 @@ Ces résultats nous ont fait passer à **FOMO (`MobileNetV2 0.35`)**, le détect
 | **Architecture** | `Dense 32 → Dense 16` | `1D Conv 8 → Dropout → 1D Conv 16` | YOLO-Pro testé, **FOMO MobileNetV2 0.35** retenu |
 | **Cycles / LR / Batch** | `100` / `0.005` / `32` | `120` / `0.001` / `32` | `120` / `0.0005` / `16` (YOLO) |
 | **Résultat clé** | `100 %` en validation (int8) | `100 %` en validation, **`95,24 %` en test** | YOLO : mAP@50 `0,74` (val), `0,91` (test), rappel `0,47` à `0,57` |
-| **Sur la carte** | ~`1 ms`, `1,3 Ko` RAM, `14,4 Ko` Flash | `1 ms` de traitement, `1 Ko` RAM | YOLO : `26 517 ms`, `7,1 Mo` Flash → non déployable |
+| **Sur la carte** | ~`1 ms`, `1,3 Ko` RAM, `14,4 Ko` Flash | `1 ms` de traitement, `1 Ko` RAM | YOLO : `26 517 ms`, `7,1 Mo` Flash → non déployable · **FOMO : ~`106 ms` (5,1 img/s)** |
 
 **Ce que montre ce tableau** : plus la donnée est « riche » (4 nombres → une courbe → une image), plus le modèle doit être gros, plus il faut de données, et plus il est difficile de le faire tenir sur un microcontrôleur. Le choix de l'architecture dépend d'abord **de la forme des données** : `Dense` pour des nombres indépendants, `1D Conv` pour une courbe dans le temps, réseau de vision pré-entraîné pour une image.
 
