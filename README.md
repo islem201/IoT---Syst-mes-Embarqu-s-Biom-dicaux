@@ -11,6 +11,8 @@ Ce système IoT distribué assure la surveillance physiologique en temps réel d
 
 L'ensemble de la documentation détaillée (tutoriel pas-à-pas, schémas électriques Cirkit Designer, explications du code, captures Node-RED / MQTT Explorer et validation sur moniteurs série) est disponible dans l'onglet **[Wiki du dépôt](../../wiki)**.
 
+**Partie TinyML (Edge Impulse)** : entraînement des 3 modèles (MAX30102, MPU6050, caméra XIAO), captures, choix des paramètres et interprétation des résultats → **[WIKI-TinyML.md](WIKI-TinyML.md)**.
+
 ---
 
 ##  Architecture du Système
