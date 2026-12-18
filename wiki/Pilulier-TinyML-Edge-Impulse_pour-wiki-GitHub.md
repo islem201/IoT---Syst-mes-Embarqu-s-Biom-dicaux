@@ -78,6 +78,18 @@ Chaque anomalie détectée par le MAX30102 est associée à un médicament « at
 
 **Le scénario de démo, en une phrase** : le MAX30102 détecte une hypoxie → l'alarme sonne → Madame D. ouvre la boîte (MPU6050 : `ouverture`) → la caméra voit le DAFALGAN attendu (conforme) → elle referme la boîte (MPU6050 : `fermeture`) → la prise est validée, l'alarme s'arrête et l'événement est enregistré.
 
+### 0.4 L'architecture du système
+
+![Architecture du pilulier connecté : Raspberry Pi au centre, entouré des 4 cartes ESP32](https://raw.githubusercontent.com/islem201/IoT---Syst-mes-Embarqu-s-Biom-dicaux/main/wiki/images/tinyml/architecture-pilulier.png)
+
+*Schéma : le Raspberry Pi au centre (broker Mosquitto, Node-RED, Dashboard 2.0), entouré des 4 cartes.*
+
+- **3 cartes FireBeetle ESP32** : la carte 1 (MPU6050, geste d'ouverture), la carte 2 (MAX30102, constantes vitales) et la carte 4 (alarme : buzzer, LED, bouton). Elles parlent au broker en **Wi-Fi**.
+- **1 carte Seeed XIAO ESP32S3 Sense** (carte 3, caméra et modèle FOMO). Elle est reliée en **USB** à un PC, et le script `pont_cam.ps1` republie ses résultats dans le broker, car le Wi-Fi de l'école isolait la carte.
+- Chaque carte **publie** ses résultats sur ses propres topics MQTT (`esp32/sante/mpu6050/...`, `esp32/sante/max30102/...`, `esp32/sante/medicaments`) et **écoute** ceux qui la concernent (`esp32/alarme/commande` pour l'alarme).
+- **Node-RED** reçoit tout, applique les règles de la machine à états et décide quand sonner ou arrêter l'alarme : **l'IA perçoit, Node-RED décide**.
+- **Une carte par modèle** : deux bibliothèques Edge Impulse sur la même carte créaient des conflits de compilation, et une panne d'une carte n'arrête pas les autres.
+
 ---
 
 ## 1. La démarche Edge Impulse, en bref
