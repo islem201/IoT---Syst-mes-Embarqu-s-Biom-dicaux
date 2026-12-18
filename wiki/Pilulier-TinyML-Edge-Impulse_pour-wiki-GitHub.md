@@ -4,14 +4,12 @@
 
 Cette page raconte comment nous avons entraîné les **trois modèles TinyML** du pilulier connecté avec **Edge Impulse** : un modèle pour les constantes vitales (`MAX30102`), un modèle pour le geste d'ouverture de la boîte (`MPU6050`) et un modèle de vision pour reconnaître le médicament (caméra `XIAO ESP32S3 Sense`). Pour chaque capteur, on montre les captures de nos entraînements dans l'ordre où on les a faits, on explique **pourquoi on a choisi chaque paramètre**, puis on **interprète les résultats** (ce qui marche, ce qui ne marche pas, et pourquoi).
 
-> L'architecture générale (MQTT, Node-RED, câblage, machine à états) est décrite sur la page principale : [Pilulier connecté intelligent (TinyML)](Pilulier-connecté-intelligent-(TinyML)-—-Architecture-distribuée,-IA-embarquée,-MQTT-et-Node‐RED).
-
 > **Cadre pédagogique.** Ce projet est un prototype d'enseignement, pas un dispositif médical. Les classes et les seuils utilisés sont des valeurs de démonstration.
 
 ---
 
 ## Sommaire
-0. [Pourquoi ce projet : contexte et cas clinique](#0-pourquoi-ce-projet--contexte-et-cas-clinique)
+0. [Pourquoi ce projet : contexte, cas clinique et architecture](#0-pourquoi-ce-projet--contexte-cas-clinique-et-architecture)
 1. [La démarche Edge Impulse, en bref](#1-la-démarche-edge-impulse-en-bref)
 2. [Modèle 1 : constantes vitales (MAX30102)](#2-modèle-1--constantes-vitales-max30102)
 3. [Modèle 2 : geste d'ouverture de la boîte (MPU6050)](#3-modèle-2--geste-douverture-de-la-boîte-mpu6050)
@@ -21,7 +19,7 @@ Cette page raconte comment nous avons entraîné les **trois modèles TinyML** d
 
 ---
 
-## 0. Pourquoi ce projet : contexte et cas clinique
+## 0. Pourquoi ce projet : contexte, cas clinique et architecture
 
 ### 0.1 Le problème en chiffres
 
@@ -89,6 +87,129 @@ Chaque anomalie détectée par le MAX30102 est associée à un médicament « at
 - Chaque carte **publie** ses résultats sur ses propres topics MQTT (`esp32/sante/mpu6050/...`, `esp32/sante/max30102/...`, `esp32/sante/medicaments`) et **écoute** ceux qui la concernent (`esp32/alarme/commande` pour l'alarme).
 - **Node-RED** reçoit tout, applique les règles de la machine à états et décide quand sonner ou arrêter l'alarme : **l'IA perçoit, Node-RED décide**.
 - **Une carte par modèle** : deux bibliothèques Edge Impulse sur la même carte créaient des conflits de compilation, et une panne d'une carte n'arrête pas les autres.
+
+### 0.5 Le câblage des cartes
+
+Sur les **FireBeetle ESP32**, les broches I2C sont marquées **`D/T`** (`GPIO 21`, SDA) et **`C/R`** (`GPIO 22`, SCL). Chaque capteur a **son propre bus I2C** sur sa carte : on ne relie jamais deux ESP32 entre elles.
+
+```mermaid
+flowchart LR
+    subgraph C1["Carte 1 : FireBeetle ESP32"]
+        direction TB
+        C1_3V["3V3"]
+        C1_GND["GND"]
+        C1_SDA["D/T (GPIO 21) SDA"]
+        C1_SCL["C/R (GPIO 22) SCL"]
+    end
+    subgraph MPU["MPU6050 (I2C 0x68, 100 kHz)"]
+        direction TB
+        M_VCC["VCC"]
+        M_GND["GND"]
+        M_SDA["SDA"]
+        M_SCL["SCL"]
+    end
+    C1_3V --- M_VCC
+    C1_GND --- M_GND
+    C1_SDA --- M_SDA
+    C1_SCL --- M_SCL
+
+    subgraph C2["Carte 2 : FireBeetle ESP32"]
+        direction TB
+        C2_3V["3V3"]
+        C2_GND["GND"]
+        C2_SDA["D/T (GPIO 21) SDA"]
+        C2_SCL["C/R (GPIO 22) SCL"]
+    end
+    subgraph MAX["DFRobot BloodOxygen_S / MAX30102 (I2C 0x57)"]
+        direction TB
+        X_VCC["VCC"]
+        X_GND["GND"]
+        X_SDA["SDA"]
+        X_SCL["SCL"]
+    end
+    C2_3V --- X_VCC
+    C2_GND --- X_GND
+    C2_SDA --- X_SDA
+    C2_SCL --- X_SCL
+```
+
+| Carte | Composant | Broche du composant | Broche de l'ESP32 |
+| :--- | :--- | :--- | :--- |
+| **Carte 4 : alarme** | LED rouge (avec résistance 220 Ω) | anode | `GPIO 25` |
+| | Buzzer passif GT520 | `S` | `GPIO 27` |
+| | Bouton poussoir (acquittement) | une patte vers `GPIO 26`, l'autre vers `GND` | `GPIO 26` en `INPUT_PULLUP` |
+| **Carte 3 : caméra** | Caméra OV2640 | déjà intégrée à la XIAO ESP32S3 Sense | câble USB-C vers le PC (`COM6`) |
+
+### 0.6 Le contrat MQTT
+
+Toutes les cartes parlent au même **broker Mosquitto** (`172.18.32.42:1883`). Chacune a **ses propres topics**, ce qui permet de savoir tout de suite d'où vient une information.
+
+| Carte | Topic | Sens | Contenu |
+| :--- | :--- | :---: | :--- |
+| **MPU6050** | `esp32/sante/mpu6050/etat` | publie | `ouverture`, `fermeture`, `maintenu ouvert`, `maintenue fermet` |
+| **MAX30102** | `esp32/sante/max30102/etat` | publie | `normal`, `hypoxie`, `tachycardie`, `hypertension` |
+| | `esp32/sante/max30102/bpm` · `.../spo2` · `.../confiance` | publie | valeurs mesurées et confiance de l'IA |
+| | `esp32/sante/max30102/sys_bp` · `.../dia_bp` | publie | tension **simulée** |
+| | `esp32/sante/max30102/doigt` | publie | `present` / `absent` |
+| | `esp32/sante/max30102/online` | publie (LWT) | `1` en ligne, `0` si la carte se déconnecte brutalement |
+| | `esp32/sante/max30102/json` | publie | tout regroupé, par exemple `{"classe":"normal","bpm":74,"spo2":98,...}` |
+| | `esp32/sante/max30102/tension` | écoute | commande de simulation, par exemple `"150,95"` ou `"reset"` |
+| **Caméra** (via `pont_cam.ps1`) | `esp32/sante/medicaments` | publie | JSON : temps d'inférence, FPS, nombre de médicaments par classe, détections |
+| | `esp32/sante/camera/image` | publie | image JPEG `240 × 240` pour le direct |
+| **Alarme** | `esp32/alarme/commande` | écoute | `ON` / `OFF` envoyé par Node-RED |
+| | `esp32/alarme/etat` | publie | `ACTIVE`, `VEILLE`, `ACQUITTEE`, `HORS_LIGNE` |
+| | `esp32/alarme/command` | publie | `on` / `off` quand on appuie sur le bouton physique |
+
+> **Petit piège** : `commande` (avec un « e ») va de Node-RED vers l'alarme, et `command` (sans « e ») va du bouton physique vers Node-RED.
+
+Les messages d'état sont envoyés en **retained** : quand Node-RED redémarre, il récupère tout de suite le dernier état connu de chaque carte.
+
+### 0.7 Node-RED et la machine à états
+
+Node-RED est le **cerveau** du système. Les modèles d'IA disent ce qu'ils perçoivent (état du patient, état de la boîte, médicament vu), mais **ce sont des règles fixes dans Node-RED qui décident** de déclencher ou d'arrêter l'alarme. On a choisi des règles plutôt qu'une IA pour cette partie, parce qu'une décision d'alerte doit être **prévisible et explicable**.
+
+```mermaid
+stateDiagram-v2
+    [*] --> VEILLE
+    VEILLE --> ALARME_PROGRAMMEE : heure du rappel (5 s en démo)
+    VEILLE --> ALARME_MEDICALE : MAX30102 anormal (hypoxie, hypertension, tachycardie)
+    ALARME_PROGRAMMEE --> ALARME_MEDICALE : anomalie vitale prioritaire
+    ALARME_PROGRAMMEE --> BOITE_OUVERTE : MPU6050 = ouverture
+    ALARME_MEDICALE --> BOITE_OUVERTE : MPU6050 = ouverture
+    BOITE_OUVERTE --> VERIFICATION_CAM : la caméra voit un médicament
+    VERIFICATION_CAM --> PRISE_VALIDEE : bon médicament puis MPU6050 = fermeture
+    VERIFICATION_CAM --> BOITE_OUVERTE : mauvais médicament (l'alarme continue)
+    ALARME_PROGRAMMEE --> ACQUITTEE : bouton physique ou bouton du dashboard
+    ALARME_MEDICALE --> ACQUITTEE : bouton physique ou bouton du dashboard
+    PRISE_VALIDEE --> VEILLE : enregistrement CSV
+    ACQUITTEE --> VEILLE : pause anti-rebond (10 s en démo)
+```
+
+En clair :
+1. **VEILLE** : tout va bien, on attend.
+2. Une **alarme** démarre soit à l'heure du rappel, soit parce que le MAX30102 détecte une anomalie. L'anomalie médicale est **prioritaire** sur le simple rappel.
+3. Quand le MPU6050 détecte une **ouverture**, on passe en **BOITE_OUVERTE**.
+4. La caméra vérifie le médicament. Si c'est **le bon** et que la boîte est **refermée**, la prise est **validée**, l'alarme s'arrête et l'événement est enregistré dans un fichier CSV.
+5. Si c'est **le mauvais**, l'alarme continue.
+6. À tout moment, on peut **acquitter** l'alarme avec le bouton physique ou depuis le dashboard.
+
+### 0.8 Le tableau de bord en situation d'alerte
+
+![Dashboard Node-RED pendant une alerte tachycardie](https://raw.githubusercontent.com/islem201/IoT---Syst-mes-Embarqu-s-Biom-dicaux/main/wiki/images/tinyml/dashboard-alerte-tachycardie.png)
+
+*Capture du Dashboard 2.0 pendant une alerte « tachycardie ».*
+
+Ce qu'on lit sur cette capture :
+- **Le bandeau violet** : le modèle MAX30102 a détecté une **tachycardie** (BPM 150, supérieur à 100) avec une **confiance de 99,6 %**. Node-RED en déduit le médicament attendu pour la démo, **PREDNISOLONE** (compartiment n° 3), et l'alarme est active depuis 242 s.
+- **Les badges** résument la vérification croisée :
+  - « Boîte : maintenue fermée » : le MPU6050 n'a pas encore vu d'ouverture, d'où l'avertissement **« Pilulier non ouvert ! »** ;
+  - « bon médicament pas encore vu » : la caméra n'a pas encore confirmé PREDNISOLONE.
+  
+  La prise ne peut donc **pas** être validée automatiquement.
+- **Les 3 boutons** : « Acquitter / Couper l'alarme » arrête tout, « Valider la prise » permet une validation manuelle par l'aidant, et « Couper la sonnerie seulement » arrête le bruit sans fermer l'alerte.
+- **Le panneau « Constantes live »** : les valeurs en direct (137 BPM, SpO2 95 %), la tension simulée (120/80 mmHg) et l'état du doigt. Le BPM du bandeau (150) est celui **au moment de la détection**, alors que le panneau montre la **dernière mesure**. Quand le doigt est absent, la dernière mesure valide reste affichée, pour éviter les valeurs vides.
+- **Le panneau « État du pilulier »** : la dernière classe envoyée par le MPU6050 (« Maintenue fermée ») et depuis combien de temps.
+- **Le panneau « Caméra live »** : il attend des images sur `esp32/sante/camera/image`. Au moment de la capture, la caméra ne publiait pas (« Caméra muette »), et la carte alarme apparaissait **hors ligne**. Le dashboard le signale clairement, ce qui montre l'intérêt de surveiller l'état de chaque carte.
 
 ---
 
@@ -199,7 +320,7 @@ flowchart LR
 *Capture 5 : le dataset MPU6050 (60 enregistrements d'entraînement, 12 de test).*
 
 - Ici, ce sont de **vraies mesures** : on a enregistré nous-mêmes les gestes avec le MPU6050 fixé sur la boîte.
-- **72 enregistrements de 3 s** (3 min 36 s au total), sur **4 classes** : `ouverture`, `fermeture`, `maintenu ouvert`, `maintenue fermet` (libellé tel qu'il a été saisi dans Edge Impulse, voir la note de la page principale).
+- **72 enregistrements de 3 s** (3 min 36 s au total), sur **4 classes** : `ouverture`, `fermeture`, `maintenu ouvert`, `maintenue fermet` (libellé tel qu'il a été saisi dans Edge Impulse, à harmoniser en `maintenue fermée` dans une prochaine version).
 - **Découpage 83 % / 17 %** : 60 enregistrements pour l'entraînement, 12 pour le test (3 par classe).
 - **Pourquoi 3 s par enregistrement** : un geste d'ouverture ou de fermeture dure environ 1 s. Avec 3 s, on est sûr de capter le geste en entier, avec un peu de calme avant et après.
 
@@ -274,7 +395,7 @@ flowchart LR
   - `ouverture_57` est à `86 %` (6 fenêtres `ouverture`, 1 fenêtre `maintenu ouvert`) : même phénomène, la dernière fenêtre voit une boîte déjà ouverte et immobile.
 - **Ce n'est pas gênant pour le pilulier** : ces confusions restent « du bon côté ». Une fermeture lue comme « maintenue fermée » mène au même état final de la boîte. Le modèle ne confond **jamais** une ouverture avec une fermeture, ce qui serait la vraie erreur dangereuse.
 - **Le modèle n'est jamais indécis** (colonne `uncertain` à `0 %`), ce qui simplifie la logique côté Node-RED.
-- **Côté firmware**, pour ne pas réagir à une seule fenêtre isolée, Node-RED ne change d'état qu'à la publication d'une nouvelle classe par la carte (voir la page principale). On pourrait aller plus loin en exigeant 2 fenêtres consécutives identiques avant de valider un geste.
+- **Côté firmware**, pour ne pas réagir à une seule fenêtre isolée, Node-RED ne change d'état qu'à la publication d'une nouvelle classe par la carte (section 0.7). On pourrait aller plus loin en exigeant 2 fenêtres consécutives identiques avant de valider un geste.
 
 ---
 
@@ -364,7 +485,7 @@ Ces résultats nous ont fait passer à **FOMO (`MobileNetV2 0.35`)**, le détect
 | **Mode `Squash`** | La caméra donne une image `240 × 240` qu'on réduit en `160 × 160` sans la recadrer : on ne risque pas de couper un médicament placé au bord de l'image. |
 | **Quantification `int8`** | Obligatoire pour la vitesse et la mémoire sur la XIAO. |
 
-- Le modèle FOMO tourne en continu sur la XIAO ESP32S3 : la carte envoie à chaque image le temps d'inférence (`inf_ms`), les images par seconde (`fps`) et le nombre de médicaments détectés par classe (`counts`, `dets`), affichés en direct dans le tableau de bord « Caméra Live IA » de Node-RED (voir la page principale).
+- Le modèle FOMO tourne en continu sur la XIAO ESP32S3 : la carte envoie à chaque image le temps d'inférence (`inf_ms`), les images par seconde (`fps`) et le nombre de médicaments détectés par classe (`counts`, `dets`), affichés en direct dans le tableau de bord « Caméra Live IA » de Node-RED (section 0.8).
 - Pour la suite, on vise un jeu de **400 à 600 images** où **tous** les médicaments visibles sont annotés, ce qui corrige les deux causes principales du rappel faible observé avec YOLO.
 
 ---
